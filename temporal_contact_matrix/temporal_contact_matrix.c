@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +36,14 @@ static NodeItem *node_map = NULL; // Node map (hash-based, using uthash)
 
 static IntervalDBWrapper g_db = {0};  // Holds preprocessed interval tree
 static bool g_initialized = false;
+
+// NCLS may place original intervals in nested sublists. Never scan just
+// g_db.im[0 .. g_db.n): use find_intervals() to traverse all matching sublists.
+// Keep a reusable result buffer sized to the original interval count. One
+// query may legitimately match every original interval.
+// The existing global temporal DB is not thread-safe; neither is this buffer.
+static IntervalMap *g_query_results = NULL;
+static int g_query_capacity = 0;
 
 
 // -----------------------------------------------------------------------------
@@ -474,6 +483,11 @@ int init_temporal_db(const char *filename) {
         return 0;  // Failure
     }
 
+    // The original interval count is the maximum possible number of matches.
+    // Do not use g_db.n for output capacity: it is the COMPACT index length.
+    g_query_capacity = n_intervals;
+    g_query_results = NULL;  // allocated on first window query
+
     g_initialized = true;
     g_refcount = 1;   // first owner
     refresh_exit_node_index();
@@ -486,6 +500,9 @@ void shutdown_temporal_db(void) {
     // Only tear down when the last owner releases.
     if (--g_refcount > 0) return;
 
+    free(g_query_results);
+    g_query_results = NULL;
+    g_query_capacity = 0;
     free_interval_db_wrapper(&g_db);
     free_node_map();
     g_initialized = false;
@@ -496,88 +513,129 @@ void shutdown_temporal_db(void) {
 }
 
 
+// Query the NCLS index, including *all* nested sublists, for intervals
+// overlapping [start, end). The buffer belongs to the DB and remains valid
+// until the next query or shutdown; do not free it at call sites.
+// Returns 1 on success (including an empty window), or 0 on failure.
+static int query_overlapping_intervals(int64_t start, int64_t end,
+                                       IntervalMap **out_hits, int *out_count) {
+    if (!out_hits || !out_count || !g_initialized || start >= end ||
+        g_query_capacity <= 0) {
+        return 0;
+    }
+    *out_hits = NULL;
+    *out_count = 0;
+
+    if (!g_query_results) {
+        if ((size_t)g_query_capacity > SIZE_MAX / sizeof(*g_query_results)) {
+            fprintf(stderr, "[ERROR] NCLS result buffer size overflow\n");
+            return 0;
+        }
+        g_query_results = (IntervalMap *)malloc(
+            (size_t)g_query_capacity * sizeof(*g_query_results));
+        if (!g_query_results) {
+            fprintf(stderr, "[ERROR] Could not allocate NCLS result buffer for %d intervals\n",
+                    g_query_capacity);
+            return 0;
+        }
+    }
+
+    IntervalIterator *it = interval_iterator_alloc();
+    if (!it) {
+        fprintf(stderr, "[ERROR] Could not allocate NCLS interval iterator\n");
+        return 0;
+    }
+
+    int n_results = 0;
+    IntervalIterator *it_out = NULL;
+    find_intervals(it, start, end,
+                   g_db.im, g_db.n, g_db.subheader, g_db.nlists,
+                   g_query_results, g_query_capacity, &n_results, &it_out);
+    free_interval_iterator(it);
+
+    if (n_results < 0 || n_results > g_query_capacity) {
+        fprintf(stderr, "[ERROR] Invalid NCLS result count: %d (capacity %d)\n",
+                n_results, g_query_capacity);
+        return 0;
+    }
+    *out_hits = g_query_results;
+    *out_count = n_results;
+    return 1;
+}
+
 int get_adjacency_matrix_for_window(int64_t start, int64_t end, float *out_matrix) {
-    if (!g_initialized || !out_matrix) return 0;
+    if (!g_initialized || !out_matrix || start >= end) return 0;
 
     int node_count = get_total_node_count();
-    
-    memset(out_matrix, 0, node_count * node_count * sizeof(float));
+    if (node_count <= 0 || (size_t)node_count > SIZE_MAX / (size_t)node_count / sizeof(float))
+        return 0;
 
-    for (int i = 0; i < g_db.n; ++i) {
-        int64_t istart = g_db.im[i].start;
-        int64_t iend = g_db.im[i].end;
+    IntervalMap *hits = NULL;
+    int nhits = 0;
+    if (!query_overlapping_intervals(start, end, &hits, &nhits)) return 0;
+    memset(out_matrix, 0, (size_t)node_count * (size_t)node_count * sizeof(float));
 
-        if (iend <= start || istart >= end) {
-            continue;  // Outside query range
-        }
-
+    for (int i = 0; i < nhits; ++i) {
+        int64_t istart = hits[i].start;
+        int64_t iend = hits[i].end;
         int src, tgt;
-        unpack_node_pair(g_db.im[i].target_id, &src, &tgt);
+        unpack_node_pair(hits[i].target_id, &src, &tgt);
+        if (src < 0 || tgt < 0 || src >= node_count || tgt >= node_count) continue;
+        if (src == g_exit_node_index || tgt == g_exit_node_index) continue;
+        if (src == tgt) continue; // self-contact is not a transmission edge
 
-        if (src >= node_count || tgt >= node_count) {
-          fprintf(stderr, "[ERROR] Node index out of bounds: src=%d, tgt=%d, node_count=%d\n", src, tgt, node_count);
-          continue;
-        }
-
-        // Skip EXIT nodes if you're using EXIT filtering
-        if (src == g_exit_node_index || tgt == g_exit_node_index) {
-            continue;
-        }
-
-        // Calculate overlap
         int64_t overlap_start = istart > start ? istart : start;
         int64_t overlap_end = iend < end ? iend : end;
         int64_t duration = overlap_end - overlap_start;
-        if (duration <= 0) {
-            continue;
-        }
+        if (duration <= 0) continue;
 
-        // Main edge weight update
-        out_matrix[src * node_count + tgt] += (float)duration;
-
-        // // Enforce symmetry
-        // HANDLED IN PYTHON INSTEAD FOR EFFICIENCY
-        // out_matrix[tgt * node_count + src] += (float)duration;
-
-        // IMPORTANT - Mark presence with self-edges
-        out_matrix[src * node_count + src] += 1.0f; // presence marker
-        out_matrix[tgt * node_count + tgt] += 1.0f;
+        // Preserve the original directed-triangle representation. The Python
+        // wrapper symmetrizes it using mat.maximum(mat.T) when requested.
+        out_matrix[(size_t)src * node_count + tgt] += (float)duration;
+        // Legacy contact-participation markers, NOT true occupancy markers.
+        out_matrix[(size_t)src * node_count + src] += 1.0f;
+        out_matrix[(size_t)tgt * node_count + tgt] += 1.0f;
     }
-
     return 1;
 }
 
 int get_edge_list_for_window(int64_t start, int64_t end,
                              EdgeTuple *edges_out, int max_edges) {
-    if (!g_initialized) return -1;
+    if (!g_initialized || start >= end || max_edges < 0) return -1;
+
+    IntervalMap *hits = NULL;
+    int nhits = 0;
+    if (!query_overlapping_intervals(start, end, &hits, &nhits)) return -1;
 
     const bool count_only = (edges_out == NULL);
     const int node_count = get_total_node_count();
     int count = 0;
 
-    for (int i = 0; i < g_db.n; ++i) {
-        int64_t istart = g_db.im[i].start;
-        int64_t iend   = g_db.im[i].end;
-
-        if (iend <= start || istart >= end) continue;
-
+    for (int i = 0; i < nhits; ++i) {
+        int64_t istart = hits[i].start;
+        int64_t iend = hits[i].end;
         int src, tgt;
-        unpack_node_pair(g_db.im[i].target_id, &src, &tgt);
-
-        if (src >= node_count || tgt >= node_count) continue;
+        unpack_node_pair(hits[i].target_id, &src, &tgt);
+        if (src < 0 || tgt < 0 || src >= node_count || tgt >= node_count) continue;
         if (src == g_exit_node_index || tgt == g_exit_node_index) continue;
+        if (src == tgt) continue;
 
-        int64_t overlap_start = (istart > start ? istart : start);
-        int64_t overlap_end   = (iend   < end   ? iend   : end);
-        int64_t duration      = overlap_end - overlap_start;
+        int64_t overlap_start = istart > start ? istart : start;
+        int64_t overlap_end = iend < end ? iend : end;
+        int64_t duration = overlap_end - overlap_start;
         if (duration <= 0) continue;
 
-        // We will emit 3 tuples: (src,tgt,duration), (src,src,1.0), (tgt,tgt,1.0)
+        if (count > INT_MAX - 3) {
+            fprintf(stderr, "[ERROR] Too many edge tuples for int return type\n");
+            return -1;
+        }
         if (!count_only) {
-            if (count + 3 > max_edges) {
-                fprintf(stderr, "[ERROR] Edge buffer full at %d entries (need +3)\n", count);
+            if (count > max_edges - 3) {
+                fprintf(stderr, "[ERROR] Edge buffer too small (capacity %d)\n", max_edges);
                 return -1;
             }
+            // Retain the original 3-tuple convention and weights so Python's
+            // existing diagonal mask continues to work unchanged.
             edges_out[count++] = (EdgeTuple){ src, tgt, (float)duration };
             edges_out[count++] = (EdgeTuple){ src, src, 1.0f };
             edges_out[count++] = (EdgeTuple){ tgt, tgt, 1.0f };

@@ -1,8 +1,9 @@
 """
 shuffle.py
 
-Generate synthetic patient sequence files by shuffling arrival timestamps while preserving
-within-sequence timing, with optional hash-based constraints (built-in or plugin-defined).
+Generate synthetic patient sequence files from JSON Lines input by shuffling arrival timestamps
+while preserving within-sequence timing and row metadata, with optional hash-based constraints
+(built-in or plugin-defined).
 
 Also provides utilities for:
 - listing/validating shuffle rules
@@ -15,13 +16,14 @@ import os
 import pathlib
 import random
 import argparse
+import json
 from datetime import datetime, timedelta
 from concurrent.futures import ProcessPoolExecutor
 from functools import reduce
 from collections import Counter, defaultdict
 from math import lgamma
 
-from rules_registry import register_rule, all_rules
+from rules_registry import RuleContext, register_rule, all_rules
 from plugin_loader import load_plugin_file
 
 _LOADED_PLUGIN_PATHS = set()
@@ -55,21 +57,21 @@ def save_shuffled_sequence(sequence, file_path):
 # Hash functions
 # ---------------------------
 
-def full_shuffle(dt):
+def full_shuffle(ctx):
     # put all in same pool
     return 1
 
-def same_year(dt):
-    return dt.year
+def same_year(ctx):
+    return ctx.datetime.year
 
-def same_month(dt):
-    return (dt.year, dt.month)
+def same_month(ctx):
+    return (ctx.datetime.month)
 
-def same_day_of_week(dt):
-    return dt.weekday()
+def same_day_of_week(ctx):
+    return ctx.datetime.weekday()
 
-def same_time_of_day(dt):
-    hour = dt.hour
+def same_time_of_day(ctx):
+    hour = ctx.datetime.hour
     if 5 <= hour < 12:
         return "morning"
     elif 12 <= hour < 17:
@@ -97,16 +99,87 @@ def _rule_fn(name: str):
 # Core logic (shuffle)
 # ---------------------------
 
-def _parse_row_events(row: str) -> list[tuple[str, datetime]]:
-    items = row.split(',')
-    if len(items) % 2 != 0:
-        raise ValueError(f"Bad row (odd number of tokens): {row}")
+_DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+def _row_error(message: str, line_number: int | None = None) -> ValueError:
+    prefix = f"Input line {line_number}: " if line_number is not None else ""
+    return ValueError(prefix + message)
+
+def _reject_nonstandard_json_constant(value: str):
+    raise ValueError(f"non-standard JSON value {value!r}")
+
+def _parse_input_row(row: str, line_number: int | None = None) -> tuple[dict, list[tuple[str, datetime]]]:
+    """Parse and validate one JSON Lines input row."""
+    try:
+        payload = json.loads(row, parse_constant=_reject_nonstandard_json_constant)
+    except (json.JSONDecodeError, ValueError) as e:
+        raise _row_error(f"invalid JSON ({e})", line_number) from e
+
+    if not isinstance(payload, dict):
+        raise _row_error("row must be a JSON object", line_number)
+    if "metadata" not in payload:
+        raise _row_error("missing required 'metadata' field", line_number)
+    if "events" not in payload:
+        raise _row_error("missing required 'events' field", line_number)
+
+    metadata = payload["metadata"]
+    if not isinstance(metadata, dict):
+        raise _row_error("'metadata' must be a JSON object", line_number)
+
+    raw_events = payload["events"]
+    if not isinstance(raw_events, list) or not raw_events:
+        raise _row_error("'events' must be a non-empty JSON array", line_number)
+
     events = []
-    for i in range(0, len(items), 2):
-        room = items[i]
-        dt = datetime.strptime(items[i + 1], "%Y-%m-%d %H:%M:%S")
+    for event_index, event in enumerate(raw_events):
+        if not isinstance(event, list) or len(event) != 2:
+            raise _row_error(
+                f"event {event_index} must be a two-element array [room, timestamp]",
+                line_number,
+            )
+
+        room, timestamp = event
+        if not isinstance(room, str):
+            raise _row_error(f"event {event_index} room must be a string", line_number)
+        if not isinstance(timestamp, str):
+            raise _row_error(f"event {event_index} timestamp must be a string", line_number)
+
+        try:
+            dt = datetime.strptime(timestamp, _DATETIME_FORMAT)
+        except ValueError as e:
+            raise _row_error(
+                f"event {event_index} has invalid timestamp {timestamp!r}; "
+                f"expected {_DATETIME_FORMAT!r}",
+                line_number,
+            ) from e
         events.append((room, dt))
+
+    return metadata, events
+
+def _parse_row_events(row: str) -> list[tuple[str, datetime]]:
+    """Compatibility helper returning only the events from one JSON Lines row."""
+    _, events = _parse_input_row(row)
     return events
+
+def _evaluate_rule(fn, ctx: RuleContext):
+    """Evaluate one rule and ensure its grouping value can be used as a dict key."""
+    rule_name = getattr(fn, "__name__", repr(fn))
+    try:
+        value = fn(ctx)
+    except KeyError as e:
+        missing_key = e.args[0] if e.args else "<unknown>"
+        raise ValueError(
+            f"Shuffle rule {rule_name!r} requires missing metadata field {missing_key!r}"
+        ) from e
+
+    try:
+        hash(value)
+    except TypeError as e:
+        raise ValueError(
+            f"Shuffle rule {rule_name!r} returned an unhashable value of type "
+            f"{type(value).__name__}; return a string, number, tuple, or other hashable value"
+        ) from e
+    return value
 
 def _split_events_on_exit_gap(
     events: list[tuple[str, datetime]],
@@ -152,9 +225,10 @@ def calculate_time_deltas(input_data, exit_gap_seconds: float | None = None, exi
 
     sequences = []
     initial_datetimes = []
+    metadata_rows = []
 
-    for row in input_data:
-        events = _parse_row_events(row)
+    for line_number, row in enumerate(input_data, start=1):
+        metadata, events = _parse_input_row(row, line_number=line_number)
         for segment in _split_events_on_exit_gap(events, threshold, exit_token=exit_token):
             first_datetime = segment[0][1]
             sequence = []
@@ -167,20 +241,27 @@ def calculate_time_deltas(input_data, exit_gap_seconds: float | None = None, exi
 
             sequences.append(sequence)
             initial_datetimes.append(first_datetime)
+            metadata_rows.append(metadata)
 
-    return sequences, initial_datetimes
+    return sequences, initial_datetimes, metadata_rows
 
-def shuffle_sequences(sequences, initial_datetimes, selected_hash_functions):
+def shuffle_sequences(sequences, initial_datetimes, selected_hash_functions, metadata_rows=None):
     """
     Uses global 'random' module state. Determinism is achieved by seeding before calling this function.
     """
+
+    if metadata_rows is None:
+        metadata_rows = [{} for _ in sequences]
+    if not (len(sequences) == len(initial_datetimes) == len(metadata_rows)):
+        raise ValueError("sequences, initial_datetimes, and metadata_rows must have equal lengths")
 
     # 1) Build grouping keys
     pool_fns = [fn for fn in selected_hash_functions]
 
     hash_groups = defaultdict(list)
     for i, dt in enumerate(initial_datetimes):
-        key = tuple(fn(dt) for fn in pool_fns) if pool_fns else None  # one bucket if no pool_fns
+        ctx = RuleContext(datetime=dt, metadata=metadata_rows[i])
+        key = tuple(_evaluate_rule(fn, ctx) for fn in pool_fns) if pool_fns else None  # one bucket if no pool_fns
         hash_groups[key].append(i)
 
     # 2) Shuffle within each hash group (map dest -> src)
@@ -206,16 +287,24 @@ def shuffle_sequences(sequences, initial_datetimes, selected_hash_functions):
                 new_datetime = new_initial_datetime + time_info
                 reshuffled_sequence.append((room, new_datetime))
 
-        output_row = []
-        for room, dt in reshuffled_sequence:
-            output_row.append(room)
-            output_row.append(dt.strftime("%Y-%m-%d %H:%M:%S"))
-
-        reshuffled_sequences.append(','.join(output_row))
+        output_events = [
+            [room, dt.strftime(_DATETIME_FORMAT)]
+            for room, dt in reshuffled_sequence
+        ]
+        output_row = {
+            "metadata": metadata_rows[i],
+            "events": output_events,
+        }
+        reshuffled_sequences.append(
+            json.dumps(output_row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        )
 
     return reshuffled_sequences
 
-def generate_one_shuffle(job_index, sequences, initial_datetimes, selected_hash_names, base_seed, plugin_paths=None):
+def generate_one_shuffle(
+    job_index, sequences, initial_datetimes, selected_hash_names, base_seed,
+    plugin_paths=None, metadata_rows=None
+):
     """
     Each job gets a deterministic seed derived from base_seed and job_index.
     This controls random.shuffle calls.
@@ -230,7 +319,7 @@ def generate_one_shuffle(job_index, sequences, initial_datetimes, selected_hash_
     
     # Reconstruct function objects from names (safer for multiprocessing)
     selected_fns = [_rule_fn(name) for name in selected_hash_names]
-    return shuffle_sequences(sequences, initial_datetimes, selected_fns)
+    return shuffle_sequences(sequences, initial_datetimes, selected_fns, metadata_rows=metadata_rows)
 
 # ---------------------------
 # Mixing capacity metric (pure functions; orchestrator handles CSV)
@@ -257,7 +346,7 @@ def _load_arrivals_only_from_lines(lines, exit_gap_seconds: float | None = None,
         if not line:
             continue
 
-        events = _parse_row_events(line)
+        metadata, events = _parse_input_row(line, line_number=line_no + 1)
         segments = _split_events_on_exit_gap(events, threshold, exit_token=exit_token)
 
         for seg_idx, segment in enumerate(segments):
@@ -265,7 +354,7 @@ def _load_arrivals_only_from_lines(lines, exit_gap_seconds: float | None = None,
                 continue
             first_dt = segment[0][1]
             # unique id per segment; keep line_no in there if you ever want traceability
-            arrivals.append(((line_no, seg_idx, arrival_id), first_dt))
+            arrivals.append(((line_no, seg_idx, arrival_id), first_dt, metadata))
             arrival_id += 1
 
     return arrivals
@@ -290,7 +379,7 @@ def _compute_mixing_index_series_from_arrivals(
     """
     # pre-sort arrivals by timestamp
     arrivals = sorted(arrivals, key=lambda x: x[1])
-    stamps = [int(dt.timestamp()) for _, dt in arrivals]
+    stamps = [int(dt.timestamp()) for _, dt, _ in arrivals]
 
     # Unconstrained only when no pool functions were selected
     rules = all_rules()
@@ -323,7 +412,7 @@ def _compute_mixing_index_series_from_arrivals(
             continue
 
         # multiplicities of exact timestamps across the whole window
-        ts_all = [dt.strftime("%Y-%m-%d %H:%M:%S") for _, dt in window]
+        ts_all = [dt.strftime(_DATETIME_FORMAT) for _, dt, _ in window]
         mult_all = Counter(ts_all)
         logMmax = _logfact(N) - sum(_logfact(c) for c in mult_all.values())
 
@@ -341,14 +430,15 @@ def _compute_mixing_index_series_from_arrivals(
         else:
             # group by combined pool key
             pools = defaultdict(list)
-            for _, dt in window:
-                key = tuple(fn(dt) for fn in pool_fns)
+            for _, dt, metadata in window:
+                ctx = RuleContext(datetime=dt, metadata=metadata)
+                key = tuple(_evaluate_rule(fn, ctx) for fn in pool_fns)
                 pools[key].append(dt)
 
             logM = 0.0
             for dts in pools.values():
                 n_p = len(dts)
-                ts_p = [dt.strftime("%Y-%m-%d %H:%M:%S") for dt in dts]
+                ts_p = [dt.strftime(_DATETIME_FORMAT) for dt in dts]
                 mult_p = Counter(ts_p)
                 logM += _logfact(n_p) - sum(_logfact(c) for c in mult_p.values())
 
@@ -490,7 +580,7 @@ def generate_shuffles(input_path: str, output_dir: str, num_shuffles: int,
                       exit_gap_seconds: float | None = None,
                       exit_token: str = "EXIT"):
     input_data = load_data(input_path)
-    sequences, initial_datetimes = calculate_time_deltas(input_data, exit_gap_seconds=exit_gap_seconds, exit_token=exit_token)
+    sequences, initial_datetimes, metadata_rows = calculate_time_deltas(input_data, exit_gap_seconds=exit_gap_seconds, exit_token=exit_token)
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -503,14 +593,15 @@ def generate_shuffles(input_path: str, output_dir: str, num_shuffles: int,
                 initial_datetimes,
                 selected_hash_names,
                 seed,
-                plugin_paths
+                plugin_paths,
+                metadata_rows
             )
             for idx in range(num_shuffles)
         ]
 
         for idx, future in enumerate(futures):
             shuffled_sequences = future.result()
-            file_path = os.path.join(output_dir, f"{idx}.txt")
+            file_path = os.path.join(output_dir, f"{idx}.jsonl")
             save_shuffled_sequence(shuffled_sequences, file_path)
 
 # ---------------------------
@@ -547,7 +638,7 @@ if __name__ == "__main__":
     input_data = load_data(args.input)
 
     # Precompute deltas
-    sequences, initial_datetimes = calculate_time_deltas(input_data, exit_gap_seconds=args.exit_gap_seconds, exit_token=args.exit_token)
+    sequences, initial_datetimes, metadata_rows = calculate_time_deltas(input_data, exit_gap_seconds=args.exit_gap_seconds, exit_token=args.exit_token)
 
     # Ensure output dir exists
     os.makedirs(args.output, exist_ok=True)
@@ -562,14 +653,15 @@ if __name__ == "__main__":
                 initial_datetimes,
                 selected_hash_names,
                 args.seed,
-                args.plugin
+                args.plugin,
+                metadata_rows
             )
             for idx in range(args.num_shuffles)
         ]
 
         for idx, future in enumerate(futures):
             shuffled_sequences = future.result()
-            file_path = os.path.join(args.output, f"{idx}.txt")
+            file_path = os.path.join(args.output, f"{idx}.jsonl")
             save_shuffled_sequence(shuffled_sequences, file_path)
 
     print(

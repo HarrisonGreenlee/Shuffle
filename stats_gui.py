@@ -6,7 +6,9 @@ and a folder of comparison patient files, then building a visualization dashboar
 
 Features
 --------
-- Converts each patient `.txt` file to graph format using a hardcoded converter executable.
+- Accepts metadata-aware JSONL or legacy raw patient-sequence files.
+- Automatically converts JSONL to a temporary raw sequence file before graph conversion.
+- Converts each raw patient sequence file to graph format using a hardcoded converter executable.
 - Runs `network_stats.py` temporal sweep stats (always with `directed=False`).
 - Appends all results into one run CSV and generates a dashboard via `visualize.py`.
 - Always resets run outputs (stats CSV + dashboard folder) before a run.
@@ -15,8 +17,8 @@ Features
 
 Inputs
 ------
-- Baseline patient sequence file (`.txt`)
-- Folder of comparison patient sequence files (`*.txt`)
+- Baseline patient sequence file (`.jsonl`)
+- Folder of comparison patient sequence files (`*.jsonl`; other file types are ignored)
 - Output folder
 - UTC windowing parameters: start/end datetime, stride, and window duration
 - Exit token and optional exit-gap splitting (blank disables gap handling)
@@ -60,6 +62,7 @@ except ImportError:  # Py < 3.11
 # Hardcoded tool/script paths
 # ---------------------------
 CONVERTER_EXE = "./build_contact_graph.exe"
+SEQUENCE_CONVERTER_PY = "./build_contact_graph/jsonl_to_raw_sequences.py"
 NETWORK_STATS_PY = "./network_stats.py"
 VISUALIZE_PY = "./visualize.py"
 
@@ -192,11 +195,76 @@ def run_converter(converter_exe: str, in_file: Path, out_file: Path, *, exit_tok
         raise
 
 
+def load_sequence_converter():
+    """Load the shared JSONL/raw sequence conversion helper.
+
+    Preserve the existing working-directory convention first, then fall back
+    to the directory containing this script so the two-file distribution also
+    works when stats_gui.py is launched from another directory.
+    """
+    configured_path = Path(SEQUENCE_CONVERTER_PY)
+    candidates = [
+        configured_path,
+        Path(__file__).resolve().parent / configured_path.name,
+    ]
+
+    converter_path = next((p for p in candidates if p.is_file()), None)
+    if converter_path is None:
+        checked = ", ".join(str(p) for p in candidates)
+        raise FileNotFoundError(
+            "Could not find jsonl_to_raw_sequences.py. "
+            f"Locations checked: {checked}"
+        )
+
+    return load_module_from_path(
+        f"sequence_converter_mod_{int(time.time()*1e6)}",
+        str(converter_path),
+    )
+
+
+def prepare_raw_sequence_file(
+    sequence_converter,
+    input_file: Path,
+    temp_dir: Path,
+) -> tuple[Path, Path | None, str]:
+    """Return a raw sequence file suitable for build_contact_graph.exe.
+
+    Legacy raw input is returned unchanged. JSONL input is converted into a
+    run-scoped temporary raw file. The second return value is the temporary
+    path to delete after graph conversion, or None when no conversion was
+    necessary.
+    """
+    detected_format = sequence_converter.detect_sequence_format(input_file)
+
+    if detected_format == sequence_converter.FORMAT_RAW:
+        print(f"[FORMAT] {input_file.name}: legacy raw sequence")
+        return input_file, None, detected_format
+
+    if detected_format == sequence_converter.FORMAT_JSONL:
+        raw_file = temp_dir / f"{input_file.stem}.raw.txt"
+        rows = sequence_converter.convert_jsonl_to_raw(input_file, raw_file)
+        print(
+            f"[FORMAT] {input_file.name}: JSONL -> temporary raw "
+            f"({rows} sequence rows)"
+        )
+        return raw_file, raw_file, detected_format
+
+    raise ValueError(
+        f"Unsupported patient sequence format for {input_file}: "
+        f"{detected_format!r}"
+    )
+
+
 def list_patient_files(compare_dir: str) -> list[Path]:
+    """List JSONL comparison inputs without recursively scanning folders."""
     p = Path(compare_dir)
     if not p.exists():
         return []
-    return sorted(p.glob("*.txt"))
+
+    return sorted(
+        path for path in p.iterdir()
+        if path.is_file() and path.suffix.lower() == ".jsonl"
+    )
 
 
 def make_artifact_paths(output_dir: str, run_name: str):
@@ -322,10 +390,15 @@ def compute_stats(
     # Always reset run outputs first
     csv_all, dashboard_dir, mixing_csv = reset_run_outputs(output_dir, run_name)
 
-    # Load stats module by path
+    # Load stats + shared sequence-conversion helpers by path.
     stats_mod = load_module_from_path(f"network_stats_mod_{int(time.time()*1e6)}", NETWORK_STATS_PY)
+    sequence_converter = load_sequence_converter()
 
     baseline_path = Path(baseline_input).resolve()
+    if baseline_path.suffix.lower() != ".jsonl":
+        raise ValueError(
+            f"Baseline input must be a .jsonl file; got: {baseline_path.name}"
+        )
     compare_files = list_patient_files(compare_dir)
 
     # Build work items: baseline + all files in compare_dir (excluding baseline if present)
@@ -336,7 +409,7 @@ def compute_stats(
         work_items.append(("Compared", f))
 
     if len(work_items) == 1:
-        print(f"[STATS][WARN] No comparison .txt files found in: {compare_dir}")
+        print(f"[STATS][WARN] No comparison .jsonl files found in: {compare_dir}")
         print("[STATS] Will process baseline only.")
 
     # Use a temp conversion folder under output_dir for this run
@@ -358,15 +431,30 @@ def compute_stats(
         conv_name = patient_txt.with_suffix("").name + ".graph.txt"
         conv_file = converted_dir / conv_name
 
-        print("[STATS] Converting to graph format...")
-        run_converter(
-            CONVERTER_EXE,
-            patient_txt,
-            conv_file,
-            exit_token=exit_token,
-            exit_gap_seconds=exit_gap_seconds,
-        )
+        print("[STATS] Preparing sequence input...")
+        raw_input = None
+        temporary_raw = None
+        try:
+            raw_input, temporary_raw, _detected_format = prepare_raw_sequence_file(
+                sequence_converter,
+                patient_txt,
+                converted_dir,
+            )
 
+            print("[STATS] Converting to graph format...")
+            run_converter(
+                CONVERTER_EXE,
+                raw_input,
+                conv_file,
+                exit_token=exit_token,
+                exit_gap_seconds=exit_gap_seconds,
+            )
+        finally:
+            # JSONL is de-serialized only as an intermediate step. Remove the
+            # temporary raw sequence immediately after graph construction.
+            if temporary_raw is not None:
+                print("[CLEANUP] Deleting temporary raw sequence file...")
+                safe_unlink(temporary_raw)
 
         print("[STATS] Computing stats...")
         df = None
@@ -432,15 +520,18 @@ def main():
     inputs.add_argument(
         "--baseline",
         widget="FileChooser",
-        help="Baseline patient sequence file (.txt).",
-        gooey_options={"full_width": True},
+        help="Baseline patient sequence file (.jsonl).",
+        gooey_options={
+            "full_width": True,
+            "wildcard": "JSON Lines (*.jsonl)|*.jsonl|All files (*.*)|*.*",
+        },
         required=True,
     )
 
     inputs.add_argument(
         "--compare-dir",
         widget="DirChooser",
-        help="Folder containing patient sequence files (*.txt) to compare against baseline.",
+        help="Folder containing comparison patient sequence files (*.jsonl). Other file types are ignored.",
         gooey_options={"full_width": True},
         required=True,
     )
@@ -518,7 +609,11 @@ def main():
         print(f"[ERROR] {e}")
         return
 
-    run_name = sanitize_run_name(args.run_name) or default_run_name("stats")
+    if sanitize_run_name(args.run_name):
+        run_name = sanitize_run_name(args.run_name)
+    else:
+        compare_folder_name = Path(args.compare_dir).expanduser().resolve().name or "comparisons"
+        run_name = default_run_name(f"stats_{compare_folder_name}")
 
     print("\n[STATS] Running...")
     print(f"[STATS] baseline    = {args.baseline}")

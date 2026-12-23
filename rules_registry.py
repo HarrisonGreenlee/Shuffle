@@ -2,11 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Callable, Dict, Hashable
+from typing import Any, Callable, Dict, Hashable
 
 # Registry to manage external user rules.
 
-RuleFn = Callable[[datetime], Hashable]
+@dataclass(frozen=True)
+class RuleContext:
+    """Data available to a shuffle rule for one arrival."""
+
+    datetime: datetime
+    metadata: dict[str, Any]
+
+
+RuleFn = Callable[[RuleContext], Hashable]
 
 @dataclass(frozen=True)
 class RuleSpec:

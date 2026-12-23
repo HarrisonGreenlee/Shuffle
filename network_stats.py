@@ -11,7 +11,12 @@ from scipy.sparse.linalg import eigs
 # FFI Binding to temporal_contact_matrix.{dll/so/dylib}
 # -------------------------------------------------------------------
 
-LIB_PATH = os.path.join(os.path.dirname(__file__), "temporal_contact_matrix\temporal_contact_matrix.dll")
+LIB_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "temporal_contact_matrix",
+    "temporal_contact_matrix.dll"
+)
+
 lib = ctypes.CDLL(LIB_PATH)
 
 lib.set_exit_node_label.argtypes = [ctypes.c_char_p]
@@ -197,6 +202,8 @@ def main():
         window_size=args.window,
         directed=args.directed
     )
+
+    print(df.to_string(index=False))
 
     gen.shutdown()
 

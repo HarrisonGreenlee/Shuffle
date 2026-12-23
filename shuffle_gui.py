@@ -1,32 +1,13 @@
-"""
-shuffle_gui.py
+"""One GUI for SHUFFLE generation and optional post-generation capacity.
 
-Gooey-based GUI for `shuffle.py` that generates synthetic patient sequence files and,
-optionally, computes a mixing-capacity analysis.
+Configure source data, shuffle rules, and trajectory-splitting in the Shuffle tab.
+The Permutation Capacity tab has only a post-generation checkbox and a sampling
+interval in seconds. The GUI invokes the standalone calculator by subprocess;
+no scientific capacity logic is implemented here.
 
-Features
---------
-- Loads shuffle constraints dynamically from `shuffle.list_hash_names()` as checkboxes.
-- Generates synthetic outputs via `shuffle.generate_shuffles(...)`.
-- Optionally computes mixing-index series + summary using `shuffle.py` helpers.
-- Writes a single run manifest to the output directory:
-    `shuffle_manifest.json` (overwritten each run)
-- If mixing is enabled, also writes:
-    - `mixing_index_series.csv`
-    - `mixing_index_series.png`
-
-GUI tabs
---------
-- **Shuffle**: input/output, number of files, exit token/gap, constraint selection
-- **Mixing Capacity**: optional UTC window/stride/duration settings
-- **Advanced Config**: seed and worker count
-
-Notes
------
-- Mixing inputs are validated only when "Calculate Mixing Capacity" is enabled.
-- Mixing uses the currently selected shuffle constraints from the Shuffle tab.
-- `user_plugins.py` is auto-loaded if present next to the script/executable.
-- CSV/plot output requires optional dependencies (`pandas`, `matplotlib`).
+Capacity belongs to the original input and the chosen rule combination, not to
+individual stochastic shuffled files; all generated realizations share the same
+permutation-space capacity for the same source and rules.
 """
 
 from __future__ import annotations
@@ -45,22 +26,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from gooey import Gooey, GooeyParser
-
-# Optional deps for mixing output
-try:
-    import pandas as pd  # type: ignore
-except Exception:
-    pd = None  # noqa: N816
-
-try:
-    import matplotlib
-    import matplotlib.dates as mdates
-
-    matplotlib.use("Agg")  # safe for GUI apps; we only save PNGs
-    import matplotlib.pyplot as plt  # type: ignore
-except Exception:
-    plt = None  # noqa: N816
-
 
 # ---------------------------
 # Fix blurry text on high-DPI displays (Windows only)
@@ -100,7 +65,7 @@ def slug(s: str) -> str:
 # ---------------------------
 # Manifest helpers
 # ---------------------------
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 5
 
 
 def utc_now_iso() -> str:
@@ -127,7 +92,7 @@ def atomic_write_text(path: Path, text: str):
 
 
 # ---------------------------
-# Mixing capacity parse helpers
+# Date parsing helpers
 # ---------------------------
 def _parse_optional_int(field_name: str, raw: str) -> int | None:
     """
@@ -191,35 +156,26 @@ def build_command_string(args, selected_hash_names: list[str]) -> str:
         parts += ["--exit-gap-seconds", str(args.exit_gap_seconds)]
 
 
-    # mixing flags
-    if getattr(args, "calc_mixing", False):
-        parts += ["--calc-mixing"]
-        if getattr(args, "mix_start_date", ""):
-            parts += ["--mix-start-date", str(args.mix_start_date)]
-        if getattr(args, "mix_start_time", ""):
-            parts += ["--mix-start-time", str(args.mix_start_time)]
-        if getattr(args, "mix_end_date", ""):
-            parts += ["--mix-end-date", str(args.mix_end_date)]
-        if getattr(args, "mix_end_time", ""):
-            parts += ["--mix-end-time", str(args.mix_end_time)]
-
-        # New terminology: stride + duration
-        if getattr(args, "mix_stride", ""):
-            parts += ["--mix-stride", str(args.mix_stride)]
-        if getattr(args, "mix_duration", ""):
-            parts += ["--mix-duration", str(args.mix_duration)]
+    if getattr(args, "calc_capacity", False):
+        parts += ["--calc-capacity", "--capacity-interval-seconds",
+                  str(args.capacity_interval_seconds)]
 
     return " ".join(parts)
 
 
+
 def collect_generated_files(out_dir: Path, num_expected: int) -> list[dict]:
     """
-    Assumes generator writes 0.txt..N-1.txt (your current shuffle.py does).
-    Records 'missing' if any expected file isn't present.
+    Collect metadata for generated JSONL files.
+
+    The generator writes 0.jsonl through (num_expected - 1).jsonl.
+    Records missing, empty, or unreadable files.
     """
     files: list[dict] = []
+
     for i in range(int(num_expected)):
-        p = (out_dir / f"{i}.txt").resolve()
+        p = (out_dir / f"{i}.jsonl").resolve()
+
         entry = {
             "index": i,
             "path": str(p),
@@ -229,17 +185,25 @@ def collect_generated_files(out_dir: Path, num_expected: int) -> list[dict]:
             "status": None,
             "error": None,
         }
+
         try:
-            if not p.exists():
+            if not p.is_file():
                 entry["status"] = "missing"
             else:
                 entry["size_bytes"] = p.stat().st_size
-                entry["sha256"] = sha256_file(str(p))
-                entry["status"] = "complete"
+
+                if entry["size_bytes"] == 0:
+                    entry["status"] = "empty"
+                else:
+                    entry["sha256"] = sha256_file(str(p))
+                    entry["status"] = "complete"
+
         except Exception as e:
             entry["status"] = "failed"
             entry["error"] = str(e)
+
         files.append(entry)
+
     return files
 
 
@@ -266,49 +230,44 @@ def open_file_async(path: Path):
     threading.Thread(target=_open_file_nonblocking, args=(path,), daemon=True).start()
 
 
-def write_mixing_csv(rows: list[dict], csv_path: Path) -> None:
-    if pd is None:
-        raise RuntimeError("pandas is required to write mixing CSV. Install with: pip install pandas")
-    df = pd.DataFrame(rows)
-    df.to_csv(csv_path, index=False)
+def build_capacity_command(*, source_path: Path, output_dir: Path,
+                           selected_rules: list[str], interval_seconds: int,
+                           exit_token: str, exit_gap_seconds: float | None,
+                           calculator_path: Path | None = None) -> list[str]:
+    """Capacity CLI for exactly the Shuffle-tab rules and original source dataset.
+
+    --auto-range derives the inclusive original-data coverage and chooses an
+    exclusive end boundary. The full original input defines every donor pool.
+    """
+    calculator = calculator_path or Path(__file__).resolve().with_name(
+        "calculate_shuffle_permutation_capacity.py")
+    if not calculator.is_file():
+        raise FileNotFoundError(f"Capacity calculator missing: {calculator}")
+    if source_path.suffix.lower() != ".jsonl":
+        raise ValueError("Permutation capacity needs the original .jsonl trajectory file")
+    if type(interval_seconds) is not int or interval_seconds <= 0:
+        raise ValueError("Capacity sampling interval must be a positive whole number of seconds")
+    argv = [
+        sys.executable, str(calculator),
+        "--input", str(source_path), "--output-dir", str(output_dir),
+        "--mode", "selected", "--auto-range", "--resolution", "custom",
+        "--interval-seconds", str(interval_seconds), "--exit-token", exit_token,
+        "--event-order", "chronological", "--open-stays", "error", "--plot",
+    ]
+    if exit_gap_seconds is not None:
+        argv.extend(["--exit-gap-seconds", str(exit_gap_seconds)])
+    for name in selected_rules:
+        argv.extend(["--rule", name])
+    return argv
 
 
-def write_mixing_plot(rows: list[dict], png_path: Path) -> None:
-    if plt is None:
-        raise RuntimeError("matplotlib is required to plot mixing series. Install with: pip install matplotlib")
-    if not rows:
-        raise RuntimeError("No mixing rows to plot (empty result).")
-
-    xs = [datetime.fromtimestamp(int(r["t_start"]), tz=timezone.utc) for r in rows]
-    ys = [float(r.get("I", 0.0)) for r in rows]
-
-    plt.figure()
-
-    plt.rcParams.update({
-        "font.size": 10,
-        "axes.labelsize": 15,
-        "axes.titlesize": 15,
-        "legend.fontsize": 10,
-        "xtick.labelsize": 10,
-        "ytick.labelsize": 10,
-    })
-
-
-    fig, ax = plt.subplots()
-    ax.plot(xs, ys, marker="o", markersize=3, linewidth=1)
-
-    plt.ylim(0.0, 1.0)
-    locator = mdates.AutoDateLocator(minticks=4, maxticks=20)
-    ax.xaxis.set_major_locator(locator)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
-
-    fig.autofmt_xdate(rotation=30, ha="right") 
-    plt.xlabel("Time")
-    plt.ylabel("Mixing Index")
-    plt.title("Mixing Index (per static window)")
-    plt.tight_layout()
-    plt.savefig(png_path)
-    plt.close()
+def run_capacity_command(argv: list[str]) -> None:
+    """Run the calculator in its own Python process and preserve failures."""
+    import shlex
+    print("[CAPACITY][COMMAND]", subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv), flush=True)
+    completed = subprocess.run(argv, check=False)
+    if completed.returncode:
+        raise RuntimeError(f"Capacity calculator failed (exit code {completed.returncode})")
 
 
 @Gooey(
@@ -340,7 +299,7 @@ def main():
     shuffle_tab.add_argument(
         "--input",
         widget="FileChooser",
-        help="Baseline patient sequence file (.txt).",
+        help="Original patient trajectory file (.jsonl; required for capacity).",
         gooey_options={"full_width": True},
         required=True,
     )
@@ -391,30 +350,28 @@ def main():
     )
 
     # ===========================
-    # TAB 2: Mixing Capacity
+    # TAB 2: Permutation Capacity
     # ===========================
-    mix_tab = parser.add_argument_group(
-        "Mixing Capacity",
-        "Calculate mixing capacity using the selected shuffle constraints from the 'Shuffle' tab.",
+    capacity_tab = parser.add_argument_group(
+        "Permutation Capacity",
+        "Optional: after the files are generated, calculate capacity for the same "
+        "original input, selected shuffle rules, and trajectory-splitting settings.\n"
+        "Capacity is a property of the rule-defined assignment space, not a separate "
+        "measurement of each shuffled realization. The analysis covers the full "
+        "original-data timeline automatically.",
         gooey_options={"columns": 2, "show_border": True},
     )
-
-    mix_tab.add_argument(
-        "--calc-mixing",
-        widget="BlockCheckbox",
-        gooey_options={"full_width": True, "checkbox_label": "Calculate Mixing Capacity"},
-        action="store_true",
-        help="If checked, all Mixing Capacity fields must be filled before running.",
+    capacity_tab.add_argument(
+        "--calc-capacity", widget="BlockCheckbox", action="store_true",
+        gooey_options={"full_width": True,
+                       "checkbox_label": "Calculate permutation capacity after generation"},
+        help="Uses the source file and rules from the Shuffle tab; runs after generation succeeds.",
     )
-
-    mix_tab.add_argument("--mix-start-date", widget="DateChooser", default="", help="Windowing start date (UTC).")
-    mix_tab.add_argument("--mix-start-time", widget="TimeChooser", default="00:00:00", help="Windowing start time (HH:MM:SS).")
-    mix_tab.add_argument("--mix-end-date", widget="DateChooser", default="", help="Windowing end date (UTC).")
-    mix_tab.add_argument("--mix-end-time", widget="TimeChooser", default="00:00:00", help="Windowing end time (HH:MM:SS).")
-
-    # Keep these as strings so they can start empty
-    mix_tab.add_argument("--mix-step", "--mix-stride", dest="mix_stride", default="", help="Window stride (seconds).")
-    mix_tab.add_argument("--mix-window", "--mix-duration", dest="mix_duration", default="", help="Window duration (seconds).")
+    capacity_tab.add_argument(
+        "--capacity-interval-seconds", type=int, default=86400,
+        help="Sampling interval in seconds for the capacity time series (default 86400 = 1 day). "
+             "Global capacity is independent of this interval.",
+    )
 
     # ===========================
     # TAB 3: Advanced Config
@@ -425,97 +382,38 @@ def main():
 
     args = parser.parse_args()
 
-    # Resolve selected hash rule names from checkbox flags (from Shuffle tab)
     selected_hash_names = [n for n, d in hash_dest_by_name.items() if getattr(args, d)]
 
     # ---------------------------
-    # Mixing gating / validation
-    # ---------------------------
-
+    # Parse split setting shared by shuffle generator and capacity calculation.
     raw_gap = (getattr(args, "exit_gap_seconds", "") or "").strip()
-    if raw_gap == "":
-        args.exit_gap_seconds = None
-    else:
-        try:
-            args.exit_gap_seconds = float(raw_gap)
-        except ValueError:
-            print(f"[ERROR] exit-gap-seconds must be a number (got {raw_gap!r}). Leave blank for no splitting.")
-            return
-        
+    try:
+        args.exit_gap_seconds = float(raw_gap) if raw_gap else None
+    except ValueError:
+        print(f"[ERROR] exit-gap-seconds must be a number (got {raw_gap!r}).")
+        return
     if args.exit_gap_seconds is not None and args.exit_gap_seconds <= 0:
-        print("[ERROR] exit-gap-seconds must be > 0, or leave blank for no splitting.")
+        print("[ERROR] exit-gap-seconds must be > 0, or blank to disable splitting.")
         return
 
-
-
-    mix_t_start: int | None = None
-    mix_t_end: int | None = None
-    stride: int | None = None
-    win_dur: int | None = None
-    num_steps: int | None = None
-
-    if args.calc_mixing:
-        try:
-            mix_t_start = _parse_optional_epoch_utc(args.mix_start_date, args.mix_start_time, label="mix start")
-            mix_t_end = _parse_optional_epoch_utc(args.mix_end_date, args.mix_end_time, label="mix end")
-
-            # NOTE: argparse dest names are mix_stride / mix_duration (not step_size/window_size)
-            stride = _parse_optional_int("Window stride", args.mix_stride)
-            win_dur = _parse_optional_int("Window duration", args.mix_duration)
-
-            missing = []
-            if mix_t_start is None:
-                missing.append("mix start date/time")
-            if mix_t_end is None:
-                missing.append("mix end date/time")
-            if stride is None:
-                missing.append("window stride")
-            if win_dur is None:
-                missing.append("window duration")
-
-
-            if missing:
-                print(
-                    "[ERROR] 'Calculate Mixing Capacity' is checked, but the following fields are missing: "
-                    + ", ".join(missing)
-                )
-                return
-            
-            if stride <= 0:
-                print("[ERROR] Window stride must be positive.")
-                return
-            if win_dur <= 0:
-                print("[ERROR] Window duration must be positive.")
-                return
-            if mix_t_end <= mix_t_start:
-                print("[ERROR] Mix end datetime must be after mix start datetime.")
-                return
-
-            duration = mix_t_end - mix_t_start
-            if duration < win_dur:
-                print("[ERROR] Duration is too short for the given window duration (no full windows fit).")
-                return
-
-            num_steps = ((duration - win_dur) // stride) + 1
-            if num_steps <= 0:
-                print("[ERROR] No full windows fit for the given stride/duration.")
-                return
-
-        except ValueError as e:
-            print(f"[ERROR] {e}")
+    if args.calc_capacity:
+        if type(args.capacity_interval_seconds) is not int or args.capacity_interval_seconds <= 0:
+            print("[CAPACITY][ERROR] Sampling interval must be a positive integer (seconds).")
+            return
+        if Path(args.input).suffix.lower() != ".jsonl":
+            print("[CAPACITY][ERROR] Capacity requires an original .jsonl input file.")
             return
 
-    print("\n[SHUFFLE] Generating synthetic patient files...")
+    print("\n[SHUFFLE] Preparing run...")
     print(f"[SHUFFLE] baseline={args.input}")
     print(f"[SHUFFLE] out_dir={args.output_dir}")
     print(f"[SHUFFLE] num={args.num} seed={args.seed} workers={args.workers}")
     print(f"[SHUFFLE] hashes={selected_hash_names if selected_hash_names else '(none -> Full Shuffle)'}")
 
-    if args.calc_mixing:
-        print("[MIXING] Mixing Capacity enabled.")
-        print(f"[MIXING] start_epoch_utc={mix_t_start} end_epoch_utc={mix_t_end}")
-        print(f"[MIXING] stride={stride} duration={win_dur} steps={num_steps} (computed; full windows only)")
-        print(f"[MIXING] uses_hashes={selected_hash_names if selected_hash_names else '(none -> Full Shuffle)'}")
+    if args.calc_capacity:
+        print("[CAPACITY] Will run after generation with the Shuffle-tab configuration.")
+        print(f"[CAPACITY] rules={selected_hash_names or '(unconstrained)'}; "
+              f"stride={args.capacity_interval_seconds} seconds; full input time range")
 
     # ---------------------------
     # Manifest (single batch file, overwritten each run)
@@ -543,12 +441,12 @@ def main():
             print(f"[MANIFEST][WARN] Could not hash shuffle module: {e}")
 
     cmd_str = build_command_string(args, selected_hash_names)
+    print(cmd_str)
 
-    # Will be populated if calc-mixing is enabled
-    mixing_rows: list[dict] | None = None
-    mixing_summary: dict | None = None
-    mixing_csv_path: Path | None = None
-    mixing_plot_path: Path | None = None
+    capacity_summary: dict | None = None
+    capacity_series_path: Path | None = None
+    capacity_summary_path: Path | None = None
+    capacity_plot_path: Path | None = None
 
     manifest: dict = {
         "schema_version": SCHEMA_VERSION,
@@ -579,20 +477,20 @@ def main():
             "gui_script": str(Path(__file__).resolve()),
             "user_plugins_file": str(plugin_file.resolve()) if plugin_file.exists() else None,
         },
-        "mixing_capacity": {
-            "enabled": bool(args.calc_mixing),
-            "start_epoch_utc": mix_t_start,
-            "end_epoch_utc": mix_t_end,
-            "window_stride_seconds": stride,
-            "window_duration_seconds": win_dur,
-            "num_steps": num_steps,  # computed
-            "uses_selected_hash_names": list(selected_hash_names),
-            # NEW (filled later when enabled):
+        "permutation_capacity": {
+            "enabled": bool(args.calc_capacity),
+            "status": "pending" if args.calc_capacity else "disabled",
+            "metric": "normalized_log_falling_factorial_capacity",
+            "donor_pool_scope": "entire_original_input",
+            "active_cohort": "original_hospital_presence",
+            "time_range": "auto_full_original_input",
+            "resolution": "custom",
+            "interval_seconds": int(args.capacity_interval_seconds),
+            "selected_hash_names": list(selected_hash_names),
+            "scenario": " + ".join(selected_hash_names) if selected_hash_names else "Unconstrained Shuffle",
+            "scenarios": None,
             "summary": None,
-            "artifacts": {
-                "csv": None,
-                "plot_png": None,
-            },
+            "artifacts": {"series_csv": None, "summary_csv": None, "plot_png": None},
         },
         "files": [],
     }
@@ -605,74 +503,8 @@ def main():
         print(f"[MANIFEST][WARN] Could not write started manifest: {e}")
 
     # ---------------------------
-    # If mixing is enabled, compute + save artifacts NOW (independent of shuffle generation),
-    # and open plot asynchronously so it doesn't block file generation.
-    # ---------------------------
-    if args.calc_mixing:
-        try:
-            # Compute series + summary using shuffle.py functions
-            mixing_rows = shuff.compute_mixing_index_series(
-                input_path=str(source_path),
-                selected_hash_names=selected_hash_names,
-                t_start=int(mix_t_start),
-                step=int(stride),          # stride between window starts
-                num_steps=int(num_steps),
-                window_size=int(win_dur),  # window duration
-                exit_gap_seconds=args.exit_gap_seconds,
-                exit_token=args.exit_token,
-
-            )
-            mixing_summary = shuff.summarize_mixing_rows(mixing_rows)
-
-            # Save CSV
-            mixing_csv_path = out_dir / "mixing_index_series.csv"
-            write_mixing_csv(mixing_rows, mixing_csv_path)
-
-            # Save plot PNG
-            mixing_plot_path = out_dir / "mixing_index_series.png"
-            write_mixing_plot(mixing_rows, mixing_plot_path)
-
-            # Open plot asynchronously (best effort)
-            open_file_async(mixing_plot_path)
-
-            # Update manifest with summary + artifact metadata
-            manifest["mixing_capacity"]["summary"] = mixing_summary
-            manifest["mixing_capacity"]["artifacts"]["csv"] = {
-                "path": str(mixing_csv_path.resolve()),
-                "name": mixing_csv_path.name,
-                "sha256": sha256_file(str(mixing_csv_path)),
-            }
-            manifest["mixing_capacity"]["artifacts"]["plot_png"] = {
-                "path": str(mixing_plot_path.resolve()),
-                "name": mixing_plot_path.name,
-                "sha256": sha256_file(str(mixing_plot_path)),
-            }
-
-            # Persist intermediate manifest update (still "started")
-            try:
-                atomic_write_text(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
-                print(f"[MANIFEST] Updated (mixing artifacts): {manifest_path}")
-            except Exception as e:
-                print(f"[MANIFEST][WARN] Could not update manifest with mixing artifacts: {e}")
-
-            print(f"[MIXING] Wrote CSV:  {mixing_csv_path}")
-            print(f"[MIXING] Wrote plot: {mixing_plot_path}")
-            print("[MIXING] Plot open requested (non-blocking).")
-
-        except Exception as e:
-            # Treat mixing failure as run failure when enabled
-            manifest["status"] = "failed"
-            manifest["error"] = f"Mixing computation failed: {e}"
-            try:
-                atomic_write_text(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
-                print(f"[MANIFEST] Updated (mixing failed): {manifest_path}")
-            except Exception as e2:
-                print(f"[MANIFEST][WARN] Could not write failed manifest after mixing error: {e2}")
-            print(f"[MIXING][ERROR] {e}")
-            return
-
-    # ---------------------------
-    # Run generation
+    # Generate files FIRST; capacity is a follow-up assessment of this run's
+    # original input and selected shuffle constraints.
     # ---------------------------
     try:
         shuff.generate_shuffles(
@@ -685,34 +517,84 @@ def main():
             exit_gap_seconds=args.exit_gap_seconds,
             exit_token=args.exit_token,
         )
-
         manifest["files"] = collect_generated_files(out_dir, int(args.num))
-        manifest["status"] = "complete"
-
+        bad_files = [item for item in manifest["files"] if item["status"] != "complete"]
+        if bad_files:
+            raise RuntimeError(f"Generation did not produce all expected files: {bad_files}")
+        manifest["status"] = "generated"
     except Exception as e:
         manifest["status"] = "failed"
-        manifest["error"] = str(e)
-        # Still record whatever was produced (if any)
-        try:
-            manifest["files"] = collect_generated_files(out_dir, int(args.num))
-        except Exception as e2:
-            manifest["files"] = []
-            manifest["error"] = f"{manifest['error']} | (also failed collecting outputs: {e2})"
+        manifest["error"] = f"Shuffle generation failed: {e}"
+        manifest["files"] = collect_generated_files(out_dir, int(args.num))
         raise
-
     finally:
         manifest["completed_utc"] = utc_now_iso()
         manifest["duration_seconds"] = round(time.time() - t0, 3)
-        try:
-            atomic_write_text(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
-            print(f"[MANIFEST] Updated: {manifest_path}")
-        except Exception as e:
-            print(f"[MANIFEST][WARN] Could not finalize manifest: {e}")
+        atomic_write_text(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
 
-    # Print mixing summary at end of generation process
-    if args.calc_mixing and mixing_summary is not None:
-        print("\n[MIXING][SUMMARY]")
-        print(json.dumps(mixing_summary, indent=2, sort_keys=True))
+    # ---------------------------
+    # Optional capacity subprocess, after successful generation.
+    # The output subdirectory keeps capacity artifacts distinct from JSONLs.
+    # ---------------------------
+    if args.calc_capacity:
+        try:
+            cap_dir = out_dir / "permutation_capacity"
+            cap_dir.mkdir(parents=True, exist_ok=True)
+            argv = build_capacity_command(
+                source_path=source_path, output_dir=cap_dir,
+                selected_rules=selected_hash_names,
+                interval_seconds=args.capacity_interval_seconds,
+                exit_token=args.exit_token,
+                exit_gap_seconds=args.exit_gap_seconds,
+            )
+            manifest["permutation_capacity"]["calculator_command"] = argv
+            manifest["permutation_capacity"]["calculator_sha256"] = sha256_file(argv[1])
+            manifest["permutation_capacity"]["status"] = "running"
+            atomic_write_text(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
+            run_capacity_command(argv)
+            capacity_series_path = cap_dir / "shuffle_permutation_capacity_series.csv"
+            capacity_summary_path = cap_dir / "shuffle_permutation_capacity_summary.csv"
+            capacity_plot_path = cap_dir / "shuffle_permutation_capacity.png"
+            import csv
+            with capacity_summary_path.open(newline="", encoding="utf-8") as f:
+                capacity_summary = list(csv.DictReader(f))
+            if len(capacity_summary) != 1:
+                raise RuntimeError("Expected exactly one capacity scenario matching Shuffle rules")
+            for key, path in (("series_csv", capacity_series_path),
+                              ("summary_csv", capacity_summary_path),
+                              ("plot_png", capacity_plot_path)):
+                manifest["permutation_capacity"]["artifacts"][key] = {
+                    "path": str(path.resolve()), "name": path.name,
+                    "sha256": sha256_file(str(path)),
+                }
+            manifest["permutation_capacity"]["summary"] = capacity_summary
+            manifest["permutation_capacity"]["scenarios"] = [row["scenario"] for row in capacity_summary]
+            manifest["permutation_capacity"]["status"] = "complete"
+            print(f"[CAPACITY] Global permutation capacity: {float(capacity_summary[0]['global_capacity']):.6f}")
+            print(f"[CAPACITY] Series: {capacity_series_path}")
+            print(f"[CAPACITY] Summary: {capacity_summary_path}")
+            print(f"[CAPACITY] Plot: {capacity_plot_path}")
+            open_file_async(capacity_plot_path)
+        except Exception as e:
+            manifest["permutation_capacity"]["status"] = "failed"
+            manifest["permutation_capacity"]["error"] = str(e)
+            manifest["status"] = "generated_capacity_failed"
+            manifest["error"] = f"Networks were generated, but capacity calculation failed: {e}"
+            print(f"[CAPACITY][ERROR] {manifest['error']}")
+            raise
+        finally:
+            manifest["completed_utc"] = utc_now_iso()
+            manifest["duration_seconds"] = round(time.time() - t0, 3)
+            if manifest["status"] == "generated":
+                manifest["status"] = "complete"
+            atomic_write_text(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
+    else:
+        manifest["status"] = "complete"
+        atomic_write_text(manifest_path, json.dumps(manifest, indent=2, sort_keys=True))
+
+    if args.calc_capacity and capacity_summary is not None:
+        print("\n[CAPACITY][SUMMARY]")
+        print(json.dumps(capacity_summary, indent=2, sort_keys=True))
 
     print("[SHUFFLE] Done.")
 
